@@ -56,6 +56,21 @@ int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
                     FUTEX_BITSET_MATCH_ANY);
 }
 
+#elif defined(__HAIKU__) && defined(HAVE_SYS_FUTEX_H)
+
+#include <sys/futex.h>
+
+int futex_wake(uint32_t *addr, int32_t count)
+{
+   return futex(addr, FUTEX_WAKE, count, NULL, NULL, 0);
+}
+
+int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
+{
+   return futex(addr, FUTEX_WAIT_BITSET, value, timeout, NULL,
+                FUTEX_BITSET_MATCH_ANY);
+}
+
 #elif defined(__FreeBSD__)
 
 #include <assert.h>
