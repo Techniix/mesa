@@ -16,6 +16,7 @@
 #include "vk_log.h"
 #include "nvk_device.h"
 
+#include "util/futex.h"
 #include "util/u_memory.h"
 #include "util/macros.h"
 #include "util/os_time.h"
@@ -27,8 +28,14 @@
 
 #define NVRM_SYNC_DEBUG 0
 
-/* Poll interval for the polling fallback (no wake event available, e.g.
- * WAIT_PENDING). */
+#if !UTIL_FUTEX_SUPPORTED
+#error "the nvrm back end needs futex() for VK_SYNC_WAIT_PENDING waits"
+#endif
+
+/* Longest futex sleep of a WAIT_PENDING wait that involves a dedicated
+ * (shareable) sync, whose signal may be emitted by another process and so
+ * not wake this device's futex word (Renga request R-21), and of a
+ * completion wait that got no wake event. */
 #define NVRM_SYNC_POLL_US 250
 
 /* Per-sync backing state.
@@ -474,6 +481,16 @@ sync_record_submit(struct nvrm_sync_data *d, uint64_t v)
       ;
 }
 
+/* Wake WAIT_PENDING waiters of this device after a signal was emitted or
+ * a CPU signal applied. */
+static void
+sync_note_submit(struct nvkmd_nvrm_dev *dev)
+{
+   __atomic_add_fetch(&dev->sync_submit_gen, 1, __ATOMIC_SEQ_CST);
+   if (__atomic_load_n(&dev->sync_pending_waiters, __ATOMIC_SEQ_CST) != 0)
+      futex_wake(&dev->sync_submit_gen, INT32_MAX);
+}
+
 /* Apply a CPU-side signal to the payload. A timeline takes the value directly;
  * a binary sync advances the monotonic payload by handing out a fresh signal
  * sequence number, matching how a GPU release signals it (see
@@ -491,6 +508,7 @@ sync_cpu_signal_data(struct nvkmd_nvrm_sync *sync, uint64_t value)
       v = __atomic_add_fetch(&d->submit_seq, 1, __ATOMIC_SEQ_CST);
    }
    __atomic_store_n(&d->value, v, __ATOMIC_SEQ_CST);
+   sync_note_submit(sync->dev);
 }
 
 /* Reset a binary sync to unsignaled without lowering the payload. Zeroing
@@ -822,10 +840,20 @@ sync_wait_impl(struct nvkmd_nvrm_dev *dev,
       return VK_TIMEOUT;
 
    /* WAIT_PENDING resolves against submitted values rather than the completed
-    * value the word carries, so there is no wake event for it: poll. */
-   bool can_event = !(wait_flags & VK_SYNC_WAIT_PENDING);
+    * value the word carries, so there is no GPU wake event for it: sleep on
+    * the device's futex word, which every emitted or CPU signal bumps. */
+   bool pending = wait_flags & VK_SYNC_WAIT_PENDING;
    NvHandle hEvent = 0;
-   int evFd = can_event ? sync_event_acquire(dev, &hEvent) : -1;
+   int evFd = pending ? -1 : sync_event_acquire(dev, &hEvent);
+   /* A completion wait without a wake event re-checks as often as before. */
+   uint64_t futex_cap_ns = pending ? 100000000ull : NVRM_SYNC_POLL_US * 1000ull;
+   if (pending) {
+      for (uint32_t i = 0; i < wait_count; i++) {
+         if (to_nvkmd_nvrm_sync(waits[i].sync)->dedicated)
+            futex_cap_ns = NVRM_SYNC_POLL_US * 1000ull;
+      }
+      __atomic_add_fetch(&dev->sync_pending_waiters, 1, __ATOMIC_SEQ_CST);
+   }
 
    VkResult result;
    const uint64_t wait_start = os_time_get_nano();
@@ -833,6 +861,7 @@ sync_wait_impl(struct nvkmd_nvrm_dev *dev,
    uint32_t reports = 0;
    uint32_t kicked = 0;
    for (;;) {
+      uint32_t gen = __atomic_load_n(&dev->sync_submit_gen, __ATOMIC_SEQ_CST);
       if (sync_wait_satisfied(waits, wait_count, wait_flags)) {
          /* Report a recovery, so a run shows whether a lost doorbell was the
           * cause of a stall: printed only if the stall was reported and the
@@ -885,15 +914,19 @@ sync_wait_impl(struct nvkmd_nvrm_dev *dev,
          struct pollfd pfd = { .fd = evFd, .events = POLLIN | POLLPRI };
          poll(&pfd, 1, budget_ms > 0 ? (int)budget_ms : 1);
       } else {
-         uint64_t sleep_us = remaining_ns / 1000;
-         if (sleep_us > NVRM_SYNC_POLL_US)
-            sleep_us = NVRM_SYNC_POLL_US;
-         if (sleep_us < 1)
-            sleep_us = 1;
-         os_time_sleep(sleep_us);
+         /* Capped like the event path, so the stuck reports still run. */
+         uint64_t span_ns = MIN2(remaining_ns, futex_cap_ns);
+         uint64_t deadline = (uint64_t)now + span_ns;
+         struct timespec ts = {
+            .tv_sec = deadline / 1000000000ull,
+            .tv_nsec = deadline % 1000000000ull,
+         };
+         futex_wait(&dev->sync_submit_gen, (int32_t)gen, &ts);
       }
    }
 
+   if (pending)
+      __atomic_sub_fetch(&dev->sync_pending_waiters, 1, __ATOMIC_SEQ_CST);
    sync_event_release(dev, evFd, hEvent);
 
    return result;
@@ -1048,11 +1081,15 @@ nvkmd_nvrm_sync_gpu_signal_value(struct vk_sync *_sync, uint64_t value)
 {
    struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
    struct nvrm_sync_data *d = sync_data(sync);
+   uint64_t v;
    if (sync_is_timeline(_sync)) {
       sync_record_submit(d, value);
-      return value;
+      v = value;
+   } else {
+      v = __atomic_add_fetch(&d->submit_seq, 1, __ATOMIC_SEQ_CST);
    }
-   return __atomic_add_fetch(&d->submit_seq, 1, __ATOMIC_SEQ_CST);
+   sync_note_submit(sync->dev);
+   return v;
 }
 
 /* Value a GPU acquire waits for to consume a signal of this sync. Binary

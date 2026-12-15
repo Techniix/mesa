@@ -84,6 +84,11 @@ struct nvkmd_nvrm_dev {
    struct util_dynarray sync_channels;  /* struct nvkmd_nvrm_channel * */
    struct util_dynarray sync_retiring;  /* struct nvrm_retire_entry * */
    bool sync_retire_reported;
+   /* Futex word for VK_SYNC_WAIT_PENDING waits: bumped whenever a sync of
+    * this device is signalled from the CPU or gets a GPU signal emitted, and
+    * woken while sync_pending_waiters is non-zero. */
+   uint32_t sync_submit_gen;
+   uint32_t sync_pending_waiters;
 };
 
 NVKMD_DECL_SUBCLASS(dev, nvrm);
