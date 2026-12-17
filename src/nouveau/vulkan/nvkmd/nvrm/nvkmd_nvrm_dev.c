@@ -6,6 +6,12 @@
 #include "nvkmd_nvrm.h"
 
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef __HAIKU__
+#include <FindDirectory.h>
+#include <driver_settings.h>
+#endif
 
 #include "vk_log.h"
 
@@ -16,6 +22,36 @@
 
 #include "nvos.h"
 
+
+/* A number from the user's NVK settings file, ~/config/settings/quasar/nvk
+ * (driver_settings format: one "key value" per line), which Quasar's
+ * Graphics preferences write. Leaves *out unchanged without the file, the
+ * key, or a valid number. */
+static void
+nvkmd_nvrm_user_setting_u64(const char *key, uint64_t *out)
+{
+#ifdef __HAIKU__
+   char path[B_PATH_NAME_LENGTH];
+   if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, path,
+                      sizeof(path)) != B_OK)
+      return;
+   strlcat(path, "/quasar/nvk", sizeof(path));
+   void *settings = load_driver_settings(path);
+   if (settings == NULL)
+      return;
+   const char *value = get_driver_parameter(settings, key, NULL, NULL);
+   if (value != NULL) {
+      char *end;
+      unsigned long long v = strtoull(value, &end, 10);
+      if (end != value && *end == '\0')
+         *out = v;
+   }
+   unload_driver_settings(settings);
+#else
+   (void)key;
+   (void)out;
+#endif
+}
 VkResult
 nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
                          struct vk_object_base *log_obj,
@@ -41,9 +77,17 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
    util_dynarray_init(&dev->sync_retiring, NULL);
 
    /* Hang timeout in seconds (nvkmd_nvrm_dev_check_hang()): 10 by default,
-    * Linux nouveau's job timeout; 0 turns hang detection off. */
+    * Linux nouveau's job timeout; 0 turns hang detection off. The
+    * environment overrides the user's setting (Quasar's Graphics
+    * preferences, "hang_timeout" in ~/config/settings/quasar/nvk). */
+   uint64_t hang_s = 10;
    const char *hang = getenv("NVK_NVRM_HANG_TIMEOUT");
-   uint64_t hang_s = hang != NULL ? strtoull(hang, NULL, 10) : 10;
+   if (hang != NULL)
+      hang_s = strtoull(hang, NULL, 10);
+   else
+      nvkmd_nvrm_user_setting_u64("hang_timeout", &hang_s);
+   if (hang_s > 3600)
+      hang_s = 3600;
    dev->hang_timeout_ns = hang_s * 1000000000ull;
 
    dev->mappings = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
