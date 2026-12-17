@@ -337,9 +337,12 @@ if with_platform_haiku
 endif
 
 # Renga provides inotify, which fossilize_db.c uses when sys/inotify.h is
-# found, in libgnu rather than libroot. Link it explicitly: NVK only linked
-# so far because the Rust standard library happens to add -lgnu.
-if host_machine.system() == 'haiku' and cc.check_header('sys/inotify.h')
+# found, and memfd_create(), which anon_file.c uses when the top-level
+# check found it there, in libgnu rather than libroot. Link it explicitly:
+# NVK only linked so far because the Rust standard library happens to add
+# -lgnu.
+if host_machine.system() == 'haiku' and (cc.check_header('sys/inotify.h')
+    or pre_args.contains('-DHAVE_MEMFD_CREATE'))
   deps_for_libmesa_util += cc.find_library('gnu')
 endif
 

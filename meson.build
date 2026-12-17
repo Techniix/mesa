@@ -1708,8 +1708,17 @@ functions_to_detect = {
   'sysconf': '#include <unistd.h>',
 }
 
+# Renga has memfd_create() in libgnu, which libmesa_util links there
+# (src/util/meson.build); without it os_create_anonymous_file() falls back
+# to an unlinked file on disk, for Wayland wl_shm buffers among others.
+dep_memfd_haiku = []
+if host_machine.system() == 'haiku'
+  dep_memfd_haiku = cc.find_library('gnu', required : false)
+endif
+
 foreach f, prefix: functions_to_detect
-  if cc.has_function(f, args: pre_args, prefix: prefix)
+  if cc.has_function(f, args: pre_args, prefix: prefix,
+                     dependencies : f == 'memfd_create' ? dep_memfd_haiku : [])
     pre_args += '-DHAVE_@0@'.format(f.to_upper())
   endif
 endforeach
