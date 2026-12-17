@@ -2886,7 +2886,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw) {
+      /* A CPU image is read by the CPU (or the compositor) as soon as it is
+       * presented, so the copy into it must be complete. Software devices
+       * use only CPU images; a GPU device does without libdrm. */
+      if (wsi->sw || swapchain->image_info.image_type == WSI_IMAGE_TYPE_CPU) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }
