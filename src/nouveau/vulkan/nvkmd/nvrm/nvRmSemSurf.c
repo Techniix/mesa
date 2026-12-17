@@ -81,6 +81,39 @@ NV_STATUS nvRmSemSurfCreate(struct nvkmd_nvrm_dev *dev, NvU64 size, struct NvRmS
    return NV_OK;
 }
 
+/* A semaphore surface over memory the caller allocated (a shareable sync's
+ * page); takes its own reference to it. */
+NV_STATUS nvRmSemSurfCreateForMem(struct nvkmd_nvrm_dev *dev, struct nvkmd_mem *memory, struct NvRmSemSurf **semSurfOut)
+{
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+   struct NvRmApi rm;
+   nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+
+   struct NvRmSemSurf *semSurf = CALLOC_STRUCT(NvRmSemSurf);
+   if (semSurf == NULL)
+      return NV_ERR_NO_MEMORY;
+
+   semSurf->dev = dev;
+   semSurf->refCount = 1;
+   semSurf->memory = nvkmd_mem_ref(memory);
+
+   NvHandle hMemoryPhys = nvkmd_nvrm_mem(memory)->hMemoryPhys;
+   NV_SEMAPHORE_SURFACE_ALLOC_PARAMETERS semSurfParams = {
+      .hSemaphoreMem = hMemoryPhys,
+   };
+   if (!(pdev->semSurfLayout.caps & NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_CAPS_64BIT_SEMAPHORES_SUPPORTED))
+      semSurfParams.hMaxSubmittedMem = hMemoryPhys;
+
+   NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hSubdevice, &semSurf->hSemSurf, NV_SEMAPHORE_SURFACE, &semSurfParams);
+   if (nvRes != NV_OK) {
+      nvRmSemSurfDestroy(semSurf);
+      return nvRes;
+   }
+
+   *semSurfOut = semSurf;
+   return NV_OK;
+}
+
 NV_STATUS nvRmSemSurfImport(struct nvkmd_nvrm_dev *dev, NvHandle hSemSurf, struct NvRmSemSurf **semSurfOut)
 {
    // TODO: implement

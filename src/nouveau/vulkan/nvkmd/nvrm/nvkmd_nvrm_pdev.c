@@ -414,6 +414,7 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
 
    pdev->ctlFd = -1;
    pdev->devFd = -1;
+   pdev->kmsFd = -1;
 
    asprintf(&pdev->devName, NVRM_ACTUAL_NODE_NAME, ci->minor_number);
    if (pdev->devName == NULL) {
@@ -457,6 +458,8 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
    NV_CHECK(nvRmApiAlloc(&rm, pdev->hClient, &pdev->hDevice, NV01_DEVICE_0, &ap0080));
    NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hSubdevice, NV20_SUBDEVICE_0, &ap2080));
    NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT, &pdev->semSurfLayout, sizeof(pdev->semSurfLayout)));
+   pdev->gpuId = ci->gpu_id;
+   nvkmd_nvrm_fences_probe(pdev);
 
 
    NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS archInfoParams = {};
@@ -718,6 +721,8 @@ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
 
    free(pdev->classList);
 
+   if (pdev->kmsFd >= 0)
+      close(pdev->kmsFd);
    close(pdev->devFd);
    close(pdev->ctlFd);
    free(pdev->devName);

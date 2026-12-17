@@ -48,6 +48,15 @@ struct nvkmd_nvrm_pdev {
    NvHandle hVaSpace;
    struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
    uint32_t channelClass;
+   uint32_t gpuId;
+
+   /* Semaphore-surface fences (sync_file export/import, Quasar R-18): an
+    * nvidia-modeset descriptor whose kernel has the fence ops, or -1. */
+   int kmsFd;
+   /* The semaphore-surface slot a shareable sync's payload lives in: the
+    * first one past its nvrm_sync_data header, whose words RM owns in
+    * slot 0 (see nvkmd_nvrm_sync.c). Byte offset = slot * layout size. */
+   uint32_t syncValueSlot;
 
    uint32_t numClasses;
    uint32_t *classList;
@@ -300,6 +309,8 @@ VkResult nvkmd_nvrm_create_ctx(struct nvkmd_dev *dev,
                                   enum nvkmd_engines engines,
                                   struct nvkmd_ctx **ctx_out);
 
+struct nvrm_fence_backing;
+
 struct nvkmd_nvrm_sync {
    struct vk_sync base;
    struct nvkmd_nvrm_dev *dev;
@@ -310,7 +321,14 @@ struct nvkmd_nvrm_sync {
    struct nvkmd_mem *mem;
    uint64_t offset;
    bool dedicated;
+   /* A dedicated sync's kernel fence context and RM semaphore surface,
+    * made on its first sync_file export or import. */
+   struct nvrm_fence_backing *fence;
 };
+
+/* Opens the nvidia-modeset descriptor and checks for the kernel's fence
+ * ops; leaves pdev->kmsFd -1 when there are none. */
+void nvkmd_nvrm_fences_probe(struct nvkmd_nvrm_pdev *pdev);
 
 void
 nvkmd_nvrm_sync_finish(struct vk_device *device,

@@ -13,6 +13,7 @@ struct NvRmSemSurf {
 
 
 NV_STATUS nvRmSemSurfCreate(struct nvkmd_nvrm_dev *dev, NvU64 size, struct NvRmSemSurf **semSurfOut);
+NV_STATUS nvRmSemSurfCreateForMem(struct nvkmd_nvrm_dev *dev, struct nvkmd_mem *memory, struct NvRmSemSurf **semSurfOut);
 NV_STATUS nvRmSemSurfImport(struct nvkmd_nvrm_dev *dev, NvHandle hSemSurf, struct NvRmSemSurf **semSurfOut);
 void nvRmSemSurfReference(struct NvRmSemSurf *semSurf);
 void nvRmSemSurfDestroy(struct NvRmSemSurf *semSurf);

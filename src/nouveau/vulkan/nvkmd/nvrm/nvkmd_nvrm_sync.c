@@ -5,6 +5,9 @@
 
 #include "nvkmd_nvrm.h"
 #include "nvkmd_nvrm_retire.h"
+#include "nvkmd_nvrm_log.h"
+#include "nvkms-haiku.h"
+#include "nvRmSemSurf.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -12,6 +15,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/ioctl.h>
 
 #include "vk_log.h"
 #include "nvk_device.h"
@@ -109,6 +116,30 @@ sync_data(struct nvkmd_nvrm_sync *sync)
    return (struct nvrm_sync_data *)((uint8_t *)sync->mem->map + sync->offset);
 }
 
+/* Byte offset of a dedicated sync's payload in its page: a semaphore-surface
+ * slot of its own. RM's slots are 32 bytes (payload, timestamp, monitored
+ * fence threshold, max submitted; NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_
+ * LAYOUT), and RM writes the threshold word of a slot it has waiters on, so
+ * the payload the kernel's fence context watches cannot share slot 0 with
+ * the header. Slot 0 keeps the header; RM never touches a slot without
+ * waiters. Pooled syncs keep the payload in their header's `value`. */
+static uint64_t
+sync_dedicated_value_offset(const struct nvkmd_nvrm_pdev *pdev)
+{
+   return (uint64_t)pdev->syncValueSlot * pdev->semSurfLayout.size;
+}
+
+/* The payload word the GPU releases to and acquires on. */
+static uint64_t *
+sync_value(struct nvkmd_nvrm_sync *sync)
+{
+   if (!sync->dedicated)
+      return &sync_data(sync)->value;
+   const struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(sync->dev->base.pdev);
+   return (uint64_t *)((uint8_t *)sync->mem->map + sync->offset +
+                       sync_dedicated_value_offset(pdev));
+}
+
 static bool
 sync_is_timeline(const struct vk_sync *sync)
 {
@@ -138,10 +169,13 @@ sync_pool_slots_per_page(void)
    return 0x1000 / NVRM_SYNC_SLOT_SIZE;
 }
 
+static void sync_fence_backing_destroy(void *backing);
+
 /* What a retire entry frees once its channels have retired (entry->kind). */
 enum {
    SYNC_RETIRE_POOL_SLOT,  /* a pool slot: back to its page's free bitmap */
    SYNC_RETIRE_MEM_UNREF,  /* a dedicated sync's memory: drop our reference */
+   SYNC_RETIRE_FENCE,      /* a dedicated sync's struct nvrm_fence_backing */
 };
 
 /* Return a slot to its page's free bitmap. Caller holds sync_mutex. */
@@ -161,6 +195,24 @@ sync_pool_release_slot_locked(struct nvkmd_nvrm_dev *dev,
       }
    }
    assert(!"sync slot freed into an unknown page");
+}
+
+/* Free what a retire entry names. Caller holds sync_mutex. */
+static void
+sync_retire_free_locked(struct nvkmd_nvrm_dev *dev, uint32_t kind,
+                        void *obj, uint64_t offset)
+{
+   switch (kind) {
+   case SYNC_RETIRE_MEM_UNREF:
+      nvkmd_mem_unref(obj);
+      break;
+   case SYNC_RETIRE_FENCE:
+      sync_fence_backing_destroy(obj);
+      break;
+   default:
+      sync_pool_release_slot_locked(dev, obj, offset);
+      break;
+   }
 }
 
 static uint64_t
@@ -188,10 +240,7 @@ sync_pool_reclaim_locked(struct nvkmd_nvrm_dev *dev)
    for (unsigned i = 0; i < count; i++) {
       struct nvrm_retire_entry *e = entries[i];
       if (nvrm_retire_entry_ready(e, sync_chan_completed)) {
-         if (e->kind == SYNC_RETIRE_MEM_UNREF)
-            nvkmd_mem_unref(e->mem);
-         else
-            sync_pool_release_slot_locked(dev, e->mem, e->offset);
+         sync_retire_free_locked(dev, e->kind, e->mem, e->offset);
          free(e);
       } else {
          entries[kept++] = e;
@@ -309,7 +358,7 @@ out:
  * GPU acquire or release still targets, and dropping the last reference to
  * dedicated memory would unmap it from under one. */
 static void
-sync_retire(struct nvkmd_nvrm_dev *dev, struct nvkmd_mem *mem,
+sync_retire(struct nvkmd_nvrm_dev *dev, void *mem,
             uint64_t offset, uint32_t kind)
 {
    simple_mtx_lock(&dev->sync_mutex);
@@ -323,10 +372,7 @@ sync_retire(struct nvkmd_nvrm_dev *dev, struct nvkmd_mem *mem,
                                sync_chan_completed, sync_chan_retire_point,
                                &ready_now);
    if (ready_now) {
-      if (kind == SYNC_RETIRE_MEM_UNREF)
-         nvkmd_mem_unref(mem);
-      else
-         sync_pool_release_slot_locked(dev, mem, offset);
+      sync_retire_free_locked(dev, kind, mem, offset);
    } else if (e != NULL) {
       struct nvrm_retire_entry **slot =
          util_dynarray_grow(&dev->sync_retiring, struct nvrm_retire_entry *, 1);
@@ -366,8 +412,8 @@ nvkmd_nvrm_sync_pool_finish(struct nvkmd_nvrm_dev *dev)
    assert(util_dynarray_num_elements(&dev->sync_channels,
                                      struct nvkmd_nvrm_channel *) == 0);
    util_dynarray_foreach(&dev->sync_retiring, struct nvrm_retire_entry *, it) {
-      if ((*it)->kind == SYNC_RETIRE_MEM_UNREF)
-         nvkmd_mem_unref((*it)->mem);
+      if ((*it)->kind != SYNC_RETIRE_POOL_SLOT)
+         sync_retire_free_locked(dev, (*it)->kind, (*it)->mem, (*it)->offset);
       free(*it);
    }
    util_dynarray_fini(&dev->sync_retiring);
@@ -390,6 +436,14 @@ nvkmd_nvrm_sync_pool_finish(struct nvkmd_nvrm_dev *dev)
 static void
 sync_release_backing(struct nvkmd_nvrm_sync *sync)
 {
+   if (sync->fence != NULL) {
+      /* Its pending sync_files and syncobj points signal once the GPU work
+       * already queued gets there, as on Linux, even when the program
+       * destroys the semaphore right after exporting one; so the context
+       * goes only once that work has retired. */
+      sync_retire(sync->dev, sync->fence, 0, SYNC_RETIRE_FENCE);
+      sync->fence = NULL;
+   }
    if (sync->mem == NULL)
       return;
    /* Both deferred until queued GPU work naming the word has retired. For
@@ -411,6 +465,20 @@ sync_release_backing(struct nvkmd_nvrm_sync *sync)
  * payload and the signaled/unsignaled state is derived from the header.
  */
 
+/* A zeroed page of its own for a shareable sync (or a sync_file import):
+ * header in slot 0, payload in slot pdev->syncValueSlot. */
+static VkResult
+sync_alloc_dedicated(struct nvkmd_nvrm_dev *dev, struct nvkmd_mem **mem_out)
+{
+   VkResult vkRes = nvkmd_dev_alloc_mapped_mem(&dev->base, NULL, 0x1000, 0x1000,
+                                               NVKMD_MEM_GART | NVKMD_MEM_SHARED,
+                                               NVKMD_MEM_MAP_RDWR, mem_out);
+   if (vkRes != VK_SUCCESS)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   memset((*mem_out)->map, 0, (*mem_out)->size_B);
+   return VK_SUCCESS;
+}
+
 static VkResult
 nvkmd_nvrm_sync_init(struct vk_device *_device,
                     struct vk_sync *_sync,
@@ -424,16 +492,14 @@ nvkmd_nvrm_sync_init(struct vk_device *_device,
    sync->mem = NULL;
    sync->offset = 0;
    sync->dedicated = false;
+   sync->fence = NULL;
 
    if (_sync->flags & VK_SYNC_IS_SHAREABLE) {
       /* Shareable syncs need their own mem so the backing word can be exported
        * as an opaque fd without exposing neighbouring slots. */
-      VkResult vkRes = nvkmd_dev_alloc_mapped_mem(&dev->base, NULL, 0x1000, 0x1000,
-                                                  NVKMD_MEM_GART | NVKMD_MEM_SHARED,
-                                                  NVKMD_MEM_MAP_RDWR, &sync->mem);
+      VkResult vkRes = sync_alloc_dedicated(dev, &sync->mem);
       if (vkRes != VK_SUCCESS)
-         return vk_error(_device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      memset(sync->mem->map, 0, sync->mem->size_B);
+         return vk_error(_device, vkRes);
       sync->dedicated = true;
    } else {
       VkResult result = sync_pool_alloc_slot(dev, &sync->mem, &sync->offset);
@@ -449,11 +515,11 @@ nvkmd_nvrm_sync_init(struct vk_device *_device,
     * so value (1) > reset_mark (0) reads as signaled. */
    struct nvrm_sync_data *d = sync_data(sync);
    if (sync_is_timeline(_sync)) {
-      d->value = initial_value;
+      *sync_value(sync) = initial_value;
       d->submit_seq = initial_value;
    } else if (initial_value != 0) {
       d->submit_seq = 1;
-      d->value = 1;
+      *sync_value(sync) = 1;
    }
 
    return VK_SUCCESS;
@@ -507,7 +573,7 @@ sync_cpu_signal_data(struct nvkmd_nvrm_sync *sync, uint64_t value)
    } else {
       v = __atomic_add_fetch(&d->submit_seq, 1, __ATOMIC_SEQ_CST);
    }
-   __atomic_store_n(&d->value, v, __ATOMIC_SEQ_CST);
+   __atomic_store_n(sync_value(sync), v, __ATOMIC_SEQ_CST);
    sync_note_submit(sync->dev);
 }
 
@@ -531,7 +597,7 @@ static void
 sync_reset_data(struct nvkmd_nvrm_sync *sync)
 {
    struct nvrm_sync_data *d = sync_data(sync);
-   uint64_t v = __atomic_load_n(&d->value, __ATOMIC_ACQUIRE);
+   uint64_t v = __atomic_load_n(sync_value(sync), __ATOMIC_ACQUIRE);
    uint64_t submitted = __atomic_load_n(&d->submit_seq, __ATOMIC_ACQUIRE);
    __atomic_store_n(&d->reset_mark, MAX2(v, submitted), __ATOMIC_SEQ_CST);
 }
@@ -557,7 +623,7 @@ nvkmd_nvrm_sync_get_value(struct vk_device *_device,
    struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
    struct nvrm_sync_data *d = sync_data(sync);
 
-   uint64_t v = __atomic_load_n(&d->value, __ATOMIC_ACQUIRE);
+   uint64_t v = __atomic_load_n(sync_value(sync), __ATOMIC_ACQUIRE);
    if (sync_is_timeline(_sync)) {
       *value = v;
    } else {
@@ -611,7 +677,7 @@ sync_wait_satisfied(const struct vk_sync_wait *waits, uint32_t wait_count,
        * visible, whereas the GPU-written value reaches every mapping. So take
        * the max: completion implies submission, and value covers the imported
        * case that submit_seq cannot. */
-      uint64_t value = __atomic_load_n(&d->value, __ATOMIC_ACQUIRE);
+      uint64_t value = __atomic_load_n(sync_value(sync), __ATOMIC_ACQUIRE);
       uint64_t cur = value;
       if (pending) {
          uint64_t submitted = __atomic_load_n(&d->submit_seq, __ATOMIC_ACQUIRE);
@@ -767,7 +833,7 @@ sync_wait_report_stuck(struct nvkmd_nvrm_dev *dev,
               i, (void *)sync, nvkmd_nvrm_sync_gpu_addr(waits[i].sync),
               sync_is_timeline(waits[i].sync) ? "timeline" : "binary",
               waits[i].wait_value,
-              __atomic_load_n(&d->value, __ATOMIC_ACQUIRE),
+              __atomic_load_n(sync_value(sync), __ATOMIC_ACQUIRE),
               __atomic_load_n(&d->submit_seq, __ATOMIC_ACQUIRE),
               __atomic_load_n(&d->wait_seq, __ATOMIC_ACQUIRE),
               __atomic_load_n(&d->reset_mark, __ATOMIC_ACQUIRE));
@@ -1072,6 +1138,7 @@ nvkmd_nvrm_sync_move(struct vk_device *_device,
       dst->mem = nvkmd_mem_ref(src->mem);
       dst->offset = src->offset;
       dst->dedicated = true;
+      /* The fence context stays with src, which keeps the memory too. */
 
       sync_reset_data(src);
       return VK_SUCCESS;
@@ -1083,14 +1150,17 @@ nvkmd_nvrm_sync_move(struct vk_device *_device,
    struct nvkmd_mem *tmpMem = dst->mem;
    uint64_t tmpOffset = dst->offset;
    bool tmpDedicated = dst->dedicated;
+   struct nvrm_fence_backing *tmpFence = dst->fence;
 
    dst->mem = src->mem;
    dst->offset = src->offset;
    dst->dedicated = src->dedicated;
+   dst->fence = src->fence;
 
    src->mem = tmpMem;
    src->offset = tmpOffset;
    src->dedicated = tmpDedicated;
+   src->fence = tmpFence;
 
    if (src->mem != NULL)
       sync_reset_data(src);
@@ -1116,14 +1186,17 @@ const volatile uint64_t *
 nvkmd_nvrm_sync_cpu_word(struct vk_sync *_sync)
 {
    struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
-   return &sync_data(sync)->value;
+   return sync_value(sync);
 }
 
 uint64_t
 nvkmd_nvrm_sync_gpu_addr(struct vk_sync *_sync)
 {
    struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
-   return sync->mem->va->addr + sync->offset;
+   uint64_t addr = sync->mem->va->addr + sync->offset;
+   if (sync->dedicated)
+      addr += sync_dedicated_value_offset(nvkmd_nvrm_pdev(sync->dev->base.pdev));
+   return addr;
 }
 
 /* Value a GPU release writes to signal this sync. For a binary sync this is a
@@ -1165,6 +1238,256 @@ nvkmd_nvrm_sync_gpu_wait_value(struct vk_sync *_sync, uint64_t value)
 }
 
 
+/*
+ * sync_file export and import (Quasar R-18, docs/gpu-fences.md)
+ *
+ * The kernel (nvidia-modeset's fence ops) watches a dedicated sync's payload
+ * slot through an RM semaphore surface over its page and turns values into
+ * Renga sync_file fences; or sets the slot when an imported sync_file
+ * signals. NVIDIA's user space does the same through nvidia-drm on Linux.
+ */
+
+/* NVKMS-KAPI's semaphore-surface import parameters
+ * (nvkms-kapi-private.h, struct NvKmsKapiPrivImportSemaphoreSurfaceParams),
+ * passed through to the kernel. */
+struct nvrm_kapi_semsurf_params {
+   NvHandle hClient;
+   NvHandle hSemaphoreSurface;
+   NvU64 semaphoreSurfaceSize;
+};
+static_assert(sizeof(struct nvrm_kapi_semsurf_params) == 16,
+              "NvKmsKapiPrivImportSemaphoreSurfaceParams layout");
+
+struct nvrm_fence_backing {
+   struct nvkmd_nvrm_dev *dev;
+   struct NvRmSemSurf *semSurf;
+   uint32_t ctx;  /* fence context on pdev->kmsFd, 0 if none */
+};
+
+static void
+sync_fence_backing_destroy(void *_fb)
+{
+   struct nvrm_fence_backing *fb = _fb;
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(fb->dev->base.pdev);
+   if (fb->ctx != 0) {
+      nv_haiku_kms_fence_ctx_destroy params = { .handle = fb->ctx };
+      if (ioctl(pdev->kmsFd, NV_HAIKU_KMS_FENCE_CTX_DESTROY, &params,
+                sizeof(params)) < 0)
+         fprintf(stderr, "nvk/nvrm: FENCE_CTX_DESTROY failed: %s\n",
+                 strerror(errno));
+   }
+   if (fb->semSurf != NULL)
+      nvRmSemSurfDestroy(fb->semSurf);
+   free(fb);
+}
+
+/* The sync's fence context, made on first use. */
+static VkResult
+sync_fence_backing(struct vk_device *device, struct nvkmd_nvrm_sync *sync,
+                   struct nvrm_fence_backing **fb_out)
+{
+   struct nvkmd_nvrm_dev *dev = sync->dev;
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+
+   if (sync->fence != NULL) {
+      *fb_out = sync->fence;
+      return VK_SUCCESS;
+   }
+   assert(pdev->kmsFd >= 0 && sync->dedicated);
+
+   struct nvrm_fence_backing *fb = calloc(1, sizeof(*fb));
+   if (fb == NULL)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   fb->dev = dev;
+
+   NV_STATUS nvRes = nvRmSemSurfCreateForMem(dev, sync->mem, &fb->semSurf);
+   if (nvRes != NV_OK) {
+      sync_fence_backing_destroy(fb);
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "semaphore surface for a sync: 0x%08x (%s)",
+                       (unsigned)nvRes, nvkmd_nvrm_status_str(nvRes));
+   }
+
+   /* RM checks a surface's waiters from a GPU-wide non-stall event for the
+    * notify index it is bound to; the channel only has to exist when
+    * binding (sem_surf.c). Any channel of this device will do. */
+   NvHandle hChannel = 0;
+   simple_mtx_lock(&dev->sync_mutex);
+   if (util_dynarray_num_elements(&dev->sync_channels,
+                                  struct nvkmd_nvrm_channel *) > 0)
+      hChannel = (*util_dynarray_element(&dev->sync_channels,
+                                         struct nvkmd_nvrm_channel *, 0))->hChannel;
+   simple_mtx_unlock(&dev->sync_mutex);
+   NvU32 notify = NV2080_NOTIFIERS_FIFO_EVENT_MTHD;
+   nvRes = hChannel != 0
+         ? nvRmSemSurfBindChannel(fb->semSurf, hChannel, 1, &notify)
+         : NV_ERR_INVALID_STATE;
+   if (nvRes != NV_OK) {
+      sync_fence_backing_destroy(fb);
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "binding a sync's semaphore surface: 0x%08x (%s)",
+                       (unsigned)nvRes, nvkmd_nvrm_status_str(nvRes));
+   }
+
+   struct nvrm_kapi_semsurf_params kapi = {
+      .hClient = pdev->hClient,
+      .hSemaphoreSurface = fb->semSurf->hSemSurf,
+      .semaphoreSurfaceSize = sync->mem->size_B,
+   };
+   nv_haiku_kms_fence_ctx_create params = {
+      .gpuId = pdev->gpuId,
+      .index = pdev->syncValueSlot,
+      .nvkmsParams = (uint64_t)(uintptr_t)&kapi,
+      .nvkmsParamsSize = sizeof(kapi),
+   };
+   if (ioctl(pdev->kmsFd, NV_HAIKU_KMS_FENCE_CTX_CREATE, &params,
+             sizeof(params)) < 0) {
+      int err = errno;
+      sync_fence_backing_destroy(fb);
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "FENCE_CTX_CREATE failed: %s", strerror(err));
+   }
+   fb->ctx = params.handle;
+
+   sync->fence = fb;
+   *fb_out = fb;
+   return VK_SUCCESS;
+}
+
+static VkResult
+nvkmd_nvrm_sync_export_sync_file(struct vk_device *device,
+                                 struct vk_sync *_sync,
+                                 int *sync_file)
+{
+   struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(sync->dev->base.pdev);
+   assert(!sync_is_timeline(_sync));
+
+   /* The runtime creates syncs it may export as shareable. */
+   if (!sync->dedicated)
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "sync is not exportable");
+
+   struct nvrm_fence_backing *fb;
+   VkResult result = sync_fence_backing(device, sync, &fb);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The current event is the last signal submitted. Exporting consumes it
+    * as a wait would (the runtime resets the semaphore next), so wait_seq
+    * moves past it: the Nth GPU wait must still pair with the Nth signal. */
+   struct nvrm_sync_data *d = sync_data(sync);
+   uint64_t point = __atomic_load_n(&d->submit_seq, __ATOMIC_ACQUIRE);
+   uint64_t waited = __atomic_load_n(&d->wait_seq, __ATOMIC_ACQUIRE);
+   while (point > waited &&
+          !__atomic_compare_exchange_n(&d->wait_seq, &waited, point, true,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+      ;
+
+   nv_haiku_kms_fence_create params = {
+      .context = fb->ctx,
+      .waitValue = point,
+   };
+   if (ioctl(pdev->kmsFd, NV_HAIKU_KMS_FENCE_CREATE, &params,
+             sizeof(params)) < 0)
+      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "FENCE_CREATE failed: %s", strerror(errno));
+
+   *sync_file = params.fd;
+   return VK_SUCCESS;
+}
+
+static VkResult
+nvkmd_nvrm_sync_import_sync_file(struct vk_device *device,
+                                 struct vk_sync *_sync,
+                                 int sync_file)
+{
+   struct nvkmd_nvrm_sync *sync = to_nvkmd_nvrm_sync(_sync);
+   struct nvkmd_nvrm_dev *dev = sync->dev;
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+   assert(!sync_is_timeline(_sync));
+
+   if (sync_file < 0) {
+      sync_cpu_signal_data(sync, 1);
+      sync_trigger_fifo(dev);
+      return VK_SUCCESS;
+   }
+
+   /* A fresh page whose one signal completes when the sync_file signals:
+    * the kernel then sets the payload to 1 (any value is past the
+    * pre-wait value 0). The runtime imports sync_files into temporary
+    * syncs, so nothing else uses the old backing. */
+   struct nvkmd_mem *mem;
+   VkResult result = sync_alloc_dedicated(dev, &mem);
+   if (result != VK_SUCCESS)
+      return vk_error(device, result);
+   sync_release_backing(sync);
+   sync->mem = mem;
+   sync->offset = 0;
+   sync->dedicated = true;
+
+   struct nvrm_fence_backing *fb;
+   result = sync_fence_backing(device, sync, &fb);
+   if (result != VK_SUCCESS)
+      return result;
+
+   __atomic_store_n(&sync_data(sync)->submit_seq, 1, __ATOMIC_SEQ_CST);
+   nv_haiku_kms_fence_wait params = {
+      .context = fb->ctx,
+      .fd = sync_file,
+      .preWaitValue = 0,
+      .postWaitValue = 1,
+   };
+   if (ioctl(pdev->kmsFd, NV_HAIKU_KMS_FENCE_WAIT, &params,
+             sizeof(params)) < 0)
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "FENCE_WAIT failed: %s", strerror(errno));
+
+   /* The runtime closes sync_file; the kernel holds its fence. */
+   sync_note_submit(dev);
+   return VK_SUCCESS;
+}
+
+void
+nvkmd_nvrm_fences_probe(struct nvkmd_nvrm_pdev *pdev)
+{
+   const struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS *layout =
+      &pdev->semSurfLayout;
+
+   /* Where shareable syncs keep their payload, with or without fences. */
+   uint64_t slot_size = layout->size != 0 ? layout->size : 32;
+   pdev->syncValueSlot = DIV_ROUND_UP(sizeof(struct nvrm_sync_data), slot_size);
+   if (layout->size == 0)
+      pdev->semSurfLayout.size = slot_size;
+   pdev->kmsFd = -1;
+
+   const char *env = getenv("NVK_NVRM_SYNC_FILE");
+   if (env != NULL && strcmp(env, "0") == 0)
+      return;
+
+   /* 32-bit semaphores would need the max-submitted word kept as well. */
+   if (!(layout->caps &
+         NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_CAPS_64BIT_SEMAPHORES_SUPPORTED))
+      return;
+
+   int fd = open("/dev/" NVIDIA_MODESET_DEVICE_NAME, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return;
+   nv_haiku_kms_fence_caps caps = { .gpuId = pdev->gpuId };
+   if (ioctl(fd, NV_HAIKU_KMS_GET_FENCE_CAPS, &caps, sizeof(caps)) < 0 ||
+       !caps.supported || caps.stride != slot_size) {
+      /* An older kernel driver, no syncobj module, or a layout this code
+       * does not expect: no sync_file support, as before. */
+      if (getenv("NVK_NVRM_DEBUG") != NULL)
+         fprintf(stderr, "nvk/nvrm: no kernel fences (supported %u, stride "
+                 "%" PRIu64 "): sync_file export and import off\n",
+                 caps.supported, (uint64_t)caps.stride);
+      close(fd);
+      return;
+   }
+   pdev->kmsFd = fd;
+}
+
 struct vk_sync_type
 nvkmd_nvrm_sync_get_type(struct nvkmd_nvrm_pdev *pdev)
 {
@@ -1187,5 +1510,9 @@ nvkmd_nvrm_sync_get_type(struct nvkmd_nvrm_pdev *pdev)
       .import_opaque_fd = nvkmd_nvrm_sync_import_opaque_fd,
       .export_opaque_fd = nvkmd_nvrm_sync_export_opaque_fd,
    };
+   if (pdev->kmsFd >= 0) {
+      type.import_sync_file = nvkmd_nvrm_sync_import_sync_file;
+      type.export_sync_file = nvkmd_nvrm_sync_export_sync_file;
+   }
    return type;
 }
