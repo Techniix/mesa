@@ -40,6 +40,10 @@
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
 
+#ifdef __HAIKU__
+#include "wsi_common_frametimes.h"
+#endif
+
 #include <assert.h>
 #include <time.h>
 #include <stdlib.h>
@@ -2932,8 +2936,17 @@ wsi_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    MESA_TRACE_FUNC();
    VK_FROM_HANDLE(vk_queue, queue, _queue);
 
+#ifdef __HAIKU__
+   uint64_t start = os_time_get_nano();
+   VkResult result =
+      wsi_common_queue_present(queue->base.device->physical->wsi_device,
+                               queue, pPresentInfo);
+   wsi_frametimes_present(start, os_time_get_nano());
+   return result;
+#else
    return wsi_common_queue_present(queue->base.device->physical->wsi_device,
                                    queue, pPresentInfo);
+#endif
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -40,6 +40,8 @@ endif
 # Haiku.
 if host_machine.system() == 'haiku'
   files_vulkan_wsi += files('wsi_common_renga.cpp')
+  # QUASAR_FRAMETIMES: frame-time summaries of vkQueuePresentKHR.
+  files_vulkan_wsi += files('wsi_common_frametimes.c')
   platform_deps += cpp.find_library('be')
 endif
 
