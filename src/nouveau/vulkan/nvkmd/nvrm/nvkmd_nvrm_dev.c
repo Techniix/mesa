@@ -52,6 +52,28 @@ nvkmd_nvrm_user_setting_u64(const char *key, uint64_t *out)
    (void)out;
 #endif
 }
+
+/* A true/false key in the same file; def without the file or the key. */
+bool
+nvkmd_nvrm_user_setting_bool(const char *key, bool def)
+{
+#ifdef __HAIKU__
+   char path[B_PATH_NAME_LENGTH];
+   if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, path,
+                      sizeof(path)) != B_OK)
+      return def;
+   strlcat(path, "/quasar/nvk", sizeof(path));
+   void *settings = load_driver_settings(path);
+   if (settings == NULL)
+      return def;
+   bool value = get_driver_boolean_parameter(settings, key, def, true);
+   unload_driver_settings(settings);
+   return value;
+#else
+   (void)key;
+   return def;
+#endif
+}
 VkResult
 nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
                          struct vk_object_base *log_obj,

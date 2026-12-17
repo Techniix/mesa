@@ -4,6 +4,8 @@
  */
 
 #include "nvkmd_nvrm.h"
+
+#include <stdio.h>
 #include "nvkmd_nvrm_log.h"
 
 #include "vk_log.h"
@@ -132,6 +134,64 @@ nvkmd_nvrm_alloc_tiled_mem(struct nvkmd_dev *_dev,
 	const NvU32 hClass = isSystemMem ?
 		NV01_MEMORY_SYSTEM :
 		NV01_MEMORY_LOCAL_USER;
+
+	/* A compressible kind (a dedicated, VRAM-pinned image, NVK with
+	 * has_compression): VRAM with compression tags and 64 KiB pages, which
+	 * RM requires for compression. If RM cannot (no compression tags left,
+	 * or a kind it would not choose), the memory gets the uncompressed
+	 * kind instead, as nouveau does when it has no tags: the image's
+	 * layout is the same, and SET_*_COMPRESSION has no effect on memory
+	 * whose PTEs are not compressible. */
+	struct nvkmd_nvrm_kind kind;
+	if (!nvkmd_nvrm_kind_info(pte_kind, &kind)) {
+		return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
+		                 "unsupported pte_kind(%#x)", pte_kind);
+	}
+	if (kind.compressible && (isSystemMem || !pdev->compression)) {
+		pte_kind = kind.uncompressed;
+		kind.compressible = false;
+	}
+	if (kind.compressible) {
+		const uint64_t big_B = 1ull << 16;
+		NV_MEMORY_ALLOCATION_PARAMS params = {
+			.owner = pdev->hClient,
+			.type = kind.type,
+			.flags = NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE |
+			         NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM,
+			.attr = kind.attr |
+			        DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
+			        DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) |
+			        DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED),
+			.size = align64(size_B, big_B),
+			.alignment = MAX2(align_B, big_B),
+		};
+		NvHandle hMemoryPhys = 0;
+		NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys,
+		                               NV01_MEMORY_LOCAL_USER, &params);
+		if (nvRes == NV_OK && params.format == pte_kind) {
+			VkResult result = create_mem_or_close_bo(dev, log_obj, flags,
+			                                         false, hMemoryPhys,
+			                                         params.size, va_flags,
+			                                         pte_kind,
+			                                         MAX2(va_align_B, big_B),
+			                                         mem_out);
+			if (result == VK_SUCCESS)
+				return VK_SUCCESS;
+			/* create_mem_or_close_bo() freed hMemoryPhys. */
+		} else if (nvRes == NV_OK) {
+			nvRmApiFree(&rm, hMemoryPhys);
+		}
+		static bool reported;
+		if (!reported) {
+			reported = true;
+			fprintf(stderr, "nvk: compressed memory for PTE kind %#x not "
+			        "available (RM status %#x, kind %#x); using kind %#x\n",
+			        pte_kind, (unsigned)nvRes,
+			        nvRes == NV_OK ? (unsigned)params.format : 0u,
+			        kind.uncompressed);
+		}
+		pte_kind = kind.uncompressed;
+	}
 
 	NV_MEMORY_ALLOCATION_PARAMS params = {
 		.owner = pdev->hClient,

@@ -15,6 +15,77 @@
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
 
 
+/* PTE kinds NIL picks on Turing and later (nil/image.rs,
+ * tu102_choose_pte_kind() and gb202_choose_pte_kind(); values from
+ * dev_mmu.h). For each, the allocation type and attributes from which RM
+ * chooses that same kind (memmgrChooseKind_TU102() and
+ * memmgrChooseKindCompressZ_TU102()); the caller checks RM's choice
+ * (params.format). The uncompressed kinds keep the attributes this back
+ * end always used. */
+#define KIND_ZS(depth, format, ztype, packing)                     \
+   (DRF_DEF(OS32, _ATTR, _DEPTH, depth) |                          \
+    DRF_DEF(OS32, _ATTR, _FORMAT, format) |                        \
+    DRF_DEF(OS32, _ATTR, _Z_TYPE, ztype) |                         \
+    DRF_DEF(OS32, _ATTR, _ZS_PACKING, packing))
+
+bool
+nvkmd_nvrm_kind_info(uint8_t pte_kind, struct nvkmd_nvrm_kind *out)
+{
+   const uint32_t none = DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
+   const uint32_t required = DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
+   const uint32_t z16 = KIND_ZS(_16, _PITCH, _FIXED, _Z16);
+   const uint32_t s8 = KIND_ZS(_8, _PITCH, _FIXED, _S8);
+   const uint32_t s8z24 = KIND_ZS(_32, _BLOCK_LINEAR, _FIXED, _S8Z24);
+   const uint32_t zf32 = KIND_ZS(_64, _BLOCK_LINEAR, _FLOAT, _Z32_X24S8);
+   const uint32_t z24s8 = KIND_ZS(_32, _BLOCK_LINEAR, _FIXED, _Z24S8);
+
+   switch (pte_kind) {
+   case 0x00: /* none: RM chooses (generic memory) */
+   case 0x06: /* GENERIC_MEMORY */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_IMAGE, 0, pte_kind, false };
+      return true;
+   case 0x01: /* Z16 */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_DEPTH, z16 | none, 0x01, false };
+      return true;
+   case 0x02: /* S8 */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, s8 | none, 0x02, false };
+      return true;
+   case 0x03: /* S8Z24 */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, s8z24 | none, 0x03, false };
+      return true;
+   case 0x04: /* ZF32_X24S8 */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_DEPTH, zf32 | none, 0x04, false };
+      return true;
+   case 0x05: /* Z24S8 */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, z24s8 | none, 0x05, false };
+      return true;
+   case 0x08: /* GENERIC_MEMORY_COMPRESSIBLE */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_IMAGE, required, 0x06, true };
+      return true;
+   case 0x09: /* GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_IMAGE,
+         DRF_DEF(OS32, _ATTR, _COMPR, _DISABLE_PLC_ANY), 0x06, true };
+      return true;
+   case 0x0a: /* S8_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, s8 | required, 0x02, true };
+      return true;
+   case 0x0b: /* Z16_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_DEPTH, z16 | required, 0x01, true };
+      return true;
+   case 0x0c: /* S8Z24_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, s8z24 | required, 0x03, true };
+      return true;
+   case 0x0d: /* ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_DEPTH, zf32 | required, 0x04, true };
+      return true;
+   case 0x0e: /* Z24S8_COMPRESSIBLE_DISABLE_PLC */
+      *out = (struct nvkmd_nvrm_kind) { NVOS32_TYPE_STENCIL, z24s8 | required, 0x05, true };
+      return true;
+   default:
+      return false;
+   }
+}
+
 VkResult
 nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
                        struct vk_object_base *log_obj,
@@ -74,55 +145,20 @@ nvkmd_nvrm_alloc_va(struct nvkmd_dev *_dev,
 		.alignment = align_B,
 		.hVASpace = pdev->hVaSpace,
 	};
-	switch (pte_kind) {
-		case 0x1:
-			params.type = NVOS32_TYPE_DEPTH;
-			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH);
-			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
-			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
-			break;
-		case 0x2:
-			params.type = NVOS32_TYPE_STENCIL;
-			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _8);
-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _PITCH);
-			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
-			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8);
-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
-			break;
-		case 0x3:
-			params.type = NVOS32_TYPE_STENCIL;
-			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
-			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
-			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8Z24);
-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
-			break;
-		case 0x4:
-			params.type = NVOS32_TYPE_DEPTH;
-			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _64);
-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
-			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT);
-			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32_X24S8);
-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
-			break;
-		case 0x5:
-			params.type = NVOS32_TYPE_STENCIL;
-			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
-			params.attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
-			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
-			break;
-		case 0:
-		case 0x6:
-			break;
-		default:
-			nvkmd_va_free(&va->base);
-			return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
-			                 "unsupported pte_kind(%#x)", pte_kind);
+	struct nvkmd_nvrm_kind kind;
+	if (!nvkmd_nvrm_kind_info(pte_kind, &kind)) {
+		nvkmd_va_free(&va->base);
+		return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
+		                 "unsupported pte_kind(%#x)", pte_kind);
 	}
+	if (pte_kind != 0) {
+		params.type = kind.type;
+		params.attr |= kind.attr;
+	}
+	/* Compressible kinds need big (64 KiB) GPU pages on every GPU this
+	 * back end drives (RM allows small-page compression only on GB10B). */
+	if (kind.compressible)
+		params.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
 
    NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryVirt, NV50_MEMORY_VIRTUAL, &params);
    if (nvRes != NV_OK) {

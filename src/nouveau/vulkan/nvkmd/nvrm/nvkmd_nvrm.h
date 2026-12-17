@@ -48,6 +48,8 @@ struct nvkmd_nvrm_pdev {
    NvHandle hVaSpace;
    struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
    uint32_t channelClass;
+   /* Compressible PTE kinds are used (kmd_info.has_compression). */
+   bool compression;
    uint32_t gpuId;
 
    /* Semaphore-surface fences (sync_file export/import, Quasar R-18): an
@@ -177,6 +179,20 @@ struct nvkmd_nvrm_va {
 };
 
 NVKMD_DECL_SUBCLASS(va, nvrm);
+
+bool nvkmd_nvrm_user_setting_bool(const char *key, bool def);
+
+/* What RM needs to give memory a PTE kind NIL chose (Turing and later):
+ * the allocation type and NVOS32 attr bits, and the kind's uncompressed
+ * equivalent (itself for an uncompressed kind). False for a kind this
+ * back end does not know. */
+struct nvkmd_nvrm_kind {
+   uint32_t type;
+   uint32_t attr;
+   uint8_t uncompressed;
+   bool compressible;
+};
+bool nvkmd_nvrm_kind_info(uint8_t pte_kind, struct nvkmd_nvrm_kind *out);
 
 VkResult nvkmd_nvrm_alloc_va(struct nvkmd_dev *dev,
                                 struct vk_object_base *log_obj,

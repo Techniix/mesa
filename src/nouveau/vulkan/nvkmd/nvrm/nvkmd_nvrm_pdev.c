@@ -585,8 +585,20 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
    strcpy(pdev->base.dev_info.chipset_name, getShortNameParams.gpuShortNameString);
 
 
+   /* Image compression: NIL's compressible PTE kinds, with RM's
+    * compression tags (nvkmd_nvrm_alloc_tiled_mem). Off by default until
+    * it has run on the hardware; "Image compression" in Quasar's Graphics
+    * preferences (image_compression in ~/config/settings/quasar/nvk) or
+    * NVK_NVRM_COMPRESSION=1 turns it on, NVK_NVRM_COMPRESSION=0 off.
+    * NVK_DEBUG=no_compression still wins. */
+   const char *compression_env = getenv("NVK_NVRM_COMPRESSION");
+   pdev->compression = pdev->base.dev_info.cls_eng3d >= TURING_A &&
+      (compression_env != NULL ? atoi(compression_env) != 0 :
+       nvkmd_nvrm_user_setting_bool("image_compression", false));
+
    pdev->base.kmd_info = (struct nvkmd_info) {
    	.has_dma_buf = true,
+   	.has_compression = pdev->compression,
    	.has_get_vram_used = true,
    	.has_alloc_tiled = true,
    	/* VK_EXT_map_memory_placed: nvRmApiMapMemoryAt() and the reserving
