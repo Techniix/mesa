@@ -35,6 +35,17 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
       return result;
 
    pdev->wsi_device.supports_scanout = false;
+#ifdef __HAIKU__
+   /* Mesa's explicit sync (wp_linux_drm_syncobj_v1, which Renga's compositor
+    * offers) exports a timeline semaphore as OPAQUE_FD and treats the fd as a
+    * DRM sync object on the device's DRM fd. NVK's RM back end exports
+    * OPAQUE_FD as a dma-buf of the sync's page and has no DRM fd, so the
+    * swapchain would fail to create. Present with implicit sync until syncs
+    * can be backed by sync objects (Quasar docs/gpu-fences.md). Nothing else
+    * in the WSI reads this mask. */
+   pdev->wsi_device.timeline_semaphore_export_handle_types &=
+      ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
    pdev->wsi_device.supports_modifiers =
       pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
 
