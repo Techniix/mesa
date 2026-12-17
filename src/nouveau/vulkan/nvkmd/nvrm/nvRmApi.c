@@ -8,11 +8,11 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #ifdef __HAIKU__
 #include <sys/ioccom.h>
 #else
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #endif
 
 #include "nv_escape.h"
@@ -226,7 +226,22 @@ NvU32 nvRmApiUnmapMemoryDma(NvRmApi *api, NvU32 hDevice, NvU32 hDma, NvU32 hMemo
 	return p.status;
 }
 
+/* Leaves [address, +size) reserved: mapped, inaccessible, and never handed
+ * out by the allocator, as mmap(MAP_FIXED, PROT_NONE) does on Linux. */
+static bool
+nvRmApiReserveRange(void *address, size_t size)
+{
+	void *r = mmap(address, size, PROT_NONE,
+		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+	return r == address;
+}
+
 NvU32 nvRmApiMapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset, NvU64 length, bool isSysMem, NvU32 flags, NvRmApiMapping *mapping)
+{
+	return nvRmApiMapMemoryAt(api, hDevice, hMemory, offset, length, isSysMem, flags, NULL, mapping);
+}
+
+NvU32 nvRmApiMapMemoryAt(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset, NvU64 length, bool isSysMem, NvU32 flags, void *fixedAddress, NvRmApiMapping *mapping)
 {
 	const char *nodeName;
 	if (isSysMem) {
@@ -236,6 +251,8 @@ NvU32 nvRmApiMapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset,
 	}
 
 	mapping->address = NULL;
+	mapping->size = length;
+	mapping->reserveOnUnmap = false;
 	int memFd = open(nodeName, O_RDWR | O_CLOEXEC);
 	if (memFd < 0) {
 		return NV_ERR_GENERIC;
@@ -274,20 +291,47 @@ NvU32 nvRmApiMapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset,
 	} else {
 		strcpy(mapParams.name, "NVRM vidmem");
 	}
+	if (fixedAddress != NULL) {
+		/* The kernel maps only into a free range, so the caller's
+		 * reservation goes first. Between the two calls another thread
+		 * could map into the hole; the map then fails and the range is
+		 * reserved again below. */
+		munmap(fixedAddress, length);
+		mapParams.addressSpec = B_EXACT_ADDRESS;
+		mapParams.address = fixedAddress;
+	}
 	ret = nvRmIoctl(memFd, NV_HAIKU_MAP, &mapParams, sizeof(mapParams));
+	if (ret >= 0 && fixedAddress != NULL) {
+		/* The kernel maps the whole allocation: it must be exactly the
+		 * range the caller placed (a kernel without exact placement would
+		 * also have put it elsewhere). */
+		area_info info;
+		if (mapParams.address != fixedAddress
+			|| get_area_info(ret, &info) != B_OK
+			|| info.address != fixedAddress
+			|| info.size != ((length + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1))) {
+			delete_area(ret);
+			ret = -1;
+		}
+	}
 	if (ret < 0) {
+		if (fixedAddress != NULL)
+			nvRmApiReserveRange(fixedAddress, length);
 		p.params.status = NV_ERR_GENERIC;
 		goto done1;
 	}
 	mapping->area = ret;
 	mapping->address = mapParams.address;
 #else
-	mapping->address = (void*)mmap(0, length, PROT_READ|PROT_WRITE, MAP_SHARED, memFd, 0);
+	mapping->address = (void*)mmap(fixedAddress, length, PROT_READ|PROT_WRITE,
+		MAP_SHARED | (fixedAddress != NULL ? MAP_FIXED : 0), memFd, 0);
 	if (mapping->address == MAP_FAILED) {
+		mapping->address = NULL;
+		if (fixedAddress != NULL)
+			nvRmApiReserveRange(fixedAddress, length);
 		p.params.status = NV_ERR_GENERIC;
 		goto done1;
 	}
-	mapping->size = length;
 #endif
 
 done1:
@@ -302,8 +346,13 @@ NvU32 nvRmApiUnmapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU32 flags
 	}
 #ifdef __HAIKU__
 	delete_area(mapping->area);
+	if (mapping->reserveOnUnmap)
+		nvRmApiReserveRange(mapping->address, mapping->size);
 #else
-	munmap(mapping->address, mapping->size);
+	if (mapping->reserveOnUnmap)
+		nvRmApiReserveRange(mapping->address, mapping->size);
+	else
+		munmap(mapping->address, mapping->size);
 #endif
 
 	NVOS34_PARAMETERS p = {

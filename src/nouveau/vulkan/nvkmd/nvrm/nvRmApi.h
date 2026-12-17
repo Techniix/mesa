@@ -30,11 +30,14 @@ typedef struct NvRmApi {
 typedef struct NvRmApiMapping {
 	void *stubLinearAddress;
 	void *address;
+	size_t size;
 #ifdef __HAIKU__
 	area_id area;
-#else
-	size_t size;
 #endif
+	/* Set before nvRmApiUnmapMemory() to leave the range reserved
+	 * (inaccessible, PROT_NONE) instead of free: Vulkan's
+	 * VK_MEMORY_UNMAP_RESERVE_BIT_EXT. */
+	bool reserveOnUnmap;
 } NvRmApiMapping;
 
 
@@ -50,6 +53,11 @@ NvU32 nvRmApiControl(NvRmApi *api, NvU32 hObject, NvU32 cmd, void *pParams, NvU3
 NvU32 nvRmApiMapMemoryDma(NvRmApi *api, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, NvU64 offset, NvU64 length, NvU32 flags, NvU64 *dmaOffset);
 NvU32 nvRmApiUnmapMemoryDma(NvRmApi *api, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, NvU32 flags, NvU64 dmaOffset);
 NvU32 nvRmApiMapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset, NvU64 length, bool isSysMem, NvU32 flags, NvRmApiMapping *mapping);
+/* As nvRmApiMapMemory(), at `fixedAddress` (page aligned) when it is not
+ * NULL: whatever the caller has mapped in [fixedAddress, +length) is
+ * replaced, as by mmap(MAP_FIXED); if the map fails, the range is left
+ * reserved (PROT_NONE). Vulkan's VK_EXT_map_memory_placed. */
+NvU32 nvRmApiMapMemoryAt(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU64 offset, NvU64 length, bool isSysMem, NvU32 flags, void *fixedAddress, NvRmApiMapping *mapping);
 NvU32 nvRmApiUnmapMemory(NvRmApi *api, NvU32 hDevice, NvU32 hMemory, NvU32 flags, NvRmApiMapping *mapping);
 NvU32 nvRmApiRegisterFd(NvRmApi *api, int ctlFd);
 NvU32 nvRmApiAllocOsEvent(NvRmApi *api, int fd);

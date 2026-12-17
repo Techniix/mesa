@@ -589,6 +589,12 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
    	.has_dma_buf = true,
    	.has_get_vram_used = true,
    	.has_alloc_tiled = true,
+   	/* VK_EXT_map_memory_placed: nvRmApiMapMemoryAt() and the reserving
+   	 * unmap (nvkmd_nvrm_mem_overmap). On Haiku it needs the kernel
+   	 * driver's B_EXACT_ADDRESS maps (Quasar 2026-12-17); an older one
+   	 * fails placed maps instead of misplacing them. */
+   	.has_map_fixed = true,
+   	.has_overmap = true,
 #ifdef __HAIKU__
    	/* Host-pointer import (VK_EXT_external_memory_host) goes through
    	 * ALLOC_OS_DESCRIPTOR, which needs os_lock_user_pages(). The Haiku

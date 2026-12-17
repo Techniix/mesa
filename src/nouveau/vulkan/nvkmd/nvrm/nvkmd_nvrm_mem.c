@@ -323,6 +323,11 @@ nvkmd_nvrm_mem_map(struct nvkmd_mem *_mem,
     * own pointer; hand it straight back rather than asking RM for a second
     * mapping of the same physical pages. */
    if (mem->userptr != NULL) {
+      /* VK_EXT_map_memory_placed forbids placing imported host memory, so
+       * a placed map of it is a caller bug. */
+      if (map_flags & NVKMD_MEM_MAP_FIXED)
+         return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
+                          "placed map of host-pointer memory");
       *map_out = mem->userptr;
       return VK_SUCCESS;
    }
@@ -334,9 +339,16 @@ nvkmd_nvrm_mem_map(struct nvkmd_mem *_mem,
    if (mapping == NULL)
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   NV_STATUS nvRes = nvRmApiMapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, 0, mapping);
+   /* NVKMD_MEM_MAP_FIXED (VK_EXT_map_memory_placed): the whole memory at
+    * the application's address, replacing its reservation there. */
+   void *placed = (map_flags & NVKMD_MEM_MAP_FIXED) ? fixed_addr : NULL;
+   NV_STATUS nvRes = nvRmApiMapMemoryAt(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, 0, placed, mapping);
    if (nvRes != NV_OK) {
       free(mapping);
+      if (placed != NULL)
+         return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
+                          "placed map at %p failed: 0x%08x (%s)", placed,
+                          (unsigned)nvRes, nvkmd_nvrm_status_str(nvRes));
       return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "nvRmApiMapMemory failed: 0x%08x (%s)",
                        (unsigned)nvRes, nvkmd_nvrm_status_str(nvRes));
@@ -387,6 +399,9 @@ nvkmd_nvrm_mem_unmap(struct nvkmd_mem *_mem,
    free(mapping);
 }
 
+/* Unmaps `map` and leaves its range reserved (PROT_NONE), for
+ * VK_MEMORY_UNMAP_RESERVE_BIT_EXT: the application maps something else
+ * there later with a placed map. */
 static VkResult
 nvkmd_nvrm_mem_overmap(struct nvkmd_mem *_mem,
                           struct vk_object_base *log_obj,
@@ -394,9 +409,27 @@ nvkmd_nvrm_mem_overmap(struct nvkmd_mem *_mem,
                           void *map)
 {
    struct nvkmd_nvrm_mem *mem = nvkmd_nvrm_mem(_mem);
+   struct nvkmd_nvrm_dev *dev = nvkmd_nvrm_dev(_mem->dev);
+   struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
 
-   return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
-                    "overmap unsupported (hMemoryPhys=%#x)", mem->hMemoryPhys);
+   if (mem->userptr != NULL)
+      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
+                       "reserving unmap of host-pointer memory");
+
+   struct hash_entry *ent = _mesa_hash_table_search(dev->mappings, map);
+   assert(ent != NULL);
+   if (ent == NULL)
+      return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
+                       "overmap of an unknown mapping %p", map);
+   NvRmApiMapping *mapping = ent->data;
+   _mesa_hash_table_remove(dev->mappings, ent);
+
+   struct NvRmApi rm;
+   nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+   mapping->reserveOnUnmap = true;
+   nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+   free(mapping);
+   return VK_SUCCESS;
 }
 
 static VkResult
