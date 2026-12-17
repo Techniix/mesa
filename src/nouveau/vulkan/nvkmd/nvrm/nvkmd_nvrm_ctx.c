@@ -149,12 +149,50 @@ chan_report_stuck(struct nvkmd_nvrm_channel *chan, const char *what,
 	chan_ring_doorbell(chan);
 }
 
-/* True once RM has reported a robust-channel error on this channel. */
+/* True once the channel can no longer complete work: RM has reported a
+ * robust-channel error on it, or it was stopped as hung. Also checks the
+ * whole device for a hang, so a wait on one channel notices it. */
 static bool
 chan_check_error(struct nvkmd_nvrm_channel *chan)
 {
-	volatile NvNotification *notifiers = chan->notifier->map;
-	return notifiers[NV906F_NOTIFIERS_RC].status != 0;
+	nvkmd_nvrm_dev_check_hang(chan->dev);
+	return nvkmd_nvrm_channel_lost(chan);
+}
+
+bool
+nvkmd_nvrm_channel_lost(const struct nvkmd_nvrm_channel *chan)
+{
+	return nvkmd_nvrm_channel_rc_status(chan) != 0 ||
+	       __atomic_load_n(&chan->hung, __ATOMIC_ACQUIRE);
+}
+
+/* Stop a hung channel, as Linux's nouveau kills the channel of a job that
+ * ran past its timeout (NOUVEAU_SCHED_JOB_TIMEOUT_MS, 10 s): disabled,
+ * preempted off the runlist without waiting for it to idle, RC'd by RM if
+ * the preempt fails, and its error notifier set. Its work never completes;
+ * CPU waits on it fail with VK_ERROR_DEVICE_LOST, and freeing it later no
+ * longer depends on preempting a stuck channel. Called with
+ * dev->sync_mutex held. */
+void
+nvkmd_nvrm_channel_stop(struct nvkmd_nvrm_channel *chan)
+{
+	struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(chan->dev->base.pdev);
+	struct NvRmApi rm;
+	nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+
+	__atomic_store_n(&chan->hung, true, __ATOMIC_RELEASE);
+	NVA06F_CTRL_STOP_CHANNEL_PARAMS params = { .bImmediate = NV_TRUE };
+	NV_STATUS st = nvRmApiControl(&rm, chan->hChannel,
+	                              NVA06F_CTRL_CMD_STOP_CHANNEL,
+	                              &params, sizeof(params));
+	if (st == NV_OK) {
+		fprintf(stderr, "nvk/nvrm: stopped hung %s channel %p\n",
+		        chan->kind ? chan->kind : "?", (void *)chan);
+	} else {
+		fprintf(stderr, "nvk/nvrm: stopping hung %s channel %p failed: "
+		        "0x%08x (%s)\n", chan->kind ? chan->kind : "?", (void *)chan,
+		        (unsigned)st, nvkmd_nvrm_status_str(st));
+	}
 }
 
 /* RM's robust-channel error status for the channel: 0 while it is healthy.
@@ -256,7 +294,7 @@ nvkmd_nvrm_channel_report(const struct nvkmd_nvrm_channel *chan)
 bool
 nvkmd_nvrm_channel_kick(struct nvkmd_nvrm_channel *chan)
 {
-	if (nvkmd_nvrm_channel_rc_status(chan) != 0)
+	if (nvkmd_nvrm_channel_lost(chan))
 		return false;
 	if (nvkmd_nvrm_channel_completed(chan) >=
 	    __atomic_load_n(&chan->wSeq, __ATOMIC_ACQUIRE))
@@ -664,6 +702,15 @@ nvrm_channel_sync(struct nvkmd_nvrm_channel *chan, struct vk_object_base *log_ob
          fprintf(stderr, "nvk/nvrm: push_sync: submission still running after "
                  "%.0f s; reporting the device lost so NVK prints it\n",
                  timeout_ns / 1e9);
+         /* The device is reported lost, so nothing may wait on this channel
+          * again: stop it, as hang detection would, so that the process's
+          * exit does not have to preempt a stuck channel. The dump reads the
+          * push buffer from CPU memory and is not affected. */
+         if (chan->dev->hang_timeout_ns != 0) {
+            simple_mtx_lock(&chan->dev->sync_mutex);
+            nvkmd_nvrm_channel_stop(chan);
+            simple_mtx_unlock(&chan->dev->sync_mutex);
+         }
          return vk_error(log_obj, VK_ERROR_DEVICE_LOST);
       }
       if (now >= next_report) {

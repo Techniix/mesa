@@ -89,6 +89,15 @@ struct nvkmd_nvrm_dev {
     * woken while sync_pending_waiters is non-zero. */
    uint32_t sync_submit_gen;
    uint32_t sync_pending_waiters;
+   /* Hang detection (nvkmd_nvrm_dev_check_hang()): a device whose channels
+    * have queued work and have all made no progress for hang_timeout_ns
+    * (NVK_NVRM_HANG_TIMEOUT seconds, default 10, 0 = off) has its stalled
+    * channels stopped. hang_progress is the sum of every channel's
+    * completed fence, hang_progress_ns when it last changed or the device
+    * was idle. Guarded by sync_mutex. */
+   uint64_t hang_timeout_ns;
+   uint64_t hang_progress;
+   uint64_t hang_progress_ns;
 };
 
 NVKMD_DECL_SUBCLASS(dev, nvrm);
@@ -222,6 +231,10 @@ struct nvkmd_nvrm_channel {
     * it bounds GPFIFO reuse without trusting USERD GPGet (see
     * chan_retired_gp_get). */
    uint32_t cmdBufSlotGpPut[NVRM_CTX_CMDBUF_SLOTS];
+   /* Set (atomically) once nvkmd_nvrm_channel_stop() has stopped the
+    * channel as hung: it never completes its work again, as after an RC
+    * error, whether or not RM's error notifier shows one yet. */
+   bool hung;
 };
 
 struct nvkmd_nvrm_exec_ctx {
@@ -334,6 +347,9 @@ uint64_t nvkmd_nvrm_channel_completed(const struct nvkmd_nvrm_channel *chan);
 uint32_t nvkmd_nvrm_channel_rc_status(const struct nvkmd_nvrm_channel *chan);
 void nvkmd_nvrm_channel_report(const struct nvkmd_nvrm_channel *chan);
 bool nvkmd_nvrm_channel_kick(struct nvkmd_nvrm_channel *chan);
+bool nvkmd_nvrm_channel_lost(const struct nvkmd_nvrm_channel *chan);
+void nvkmd_nvrm_channel_stop(struct nvkmd_nvrm_channel *chan);
+bool nvkmd_nvrm_dev_check_hang(struct nvkmd_nvrm_dev *dev);
 const volatile uint64_t *nvkmd_nvrm_sync_cpu_word(struct vk_sync *sync);
 uint64_t nvkmd_nvrm_channel_retire_point(const struct nvkmd_nvrm_channel *chan);
 uint64_t nvkmd_nvrm_sync_gpu_signal_value(struct vk_sync *sync, uint64_t value);

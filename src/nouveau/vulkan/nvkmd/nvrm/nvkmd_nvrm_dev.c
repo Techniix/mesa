@@ -5,6 +5,8 @@
 
 #include "nvkmd_nvrm.h"
 
+#include <stdlib.h>
+
 #include "vk_log.h"
 
 #include "util/u_memory.h"
@@ -37,6 +39,12 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
    util_dynarray_init(&dev->sync_events, NULL);
    util_dynarray_init(&dev->sync_channels, NULL);
    util_dynarray_init(&dev->sync_retiring, NULL);
+
+   /* Hang timeout in seconds (nvkmd_nvrm_dev_check_hang()): 10 by default,
+    * Linux nouveau's job timeout; 0 turns hang detection off. */
+   const char *hang = getenv("NVK_NVRM_HANG_TIMEOUT");
+   uint64_t hang_s = hang != NULL ? strtoull(hang, NULL, 10) : 10;
+   dev->hang_timeout_ns = hang_s * 1000000000ull;
 
    dev->mappings = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
    if (dev->mappings == NULL) {

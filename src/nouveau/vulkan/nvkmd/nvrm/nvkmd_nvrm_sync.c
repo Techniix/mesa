@@ -812,10 +812,11 @@ sync_channel_lost(struct nvkmd_nvrm_dev *dev)
    simple_mtx_lock(&dev->sync_mutex);
    util_dynarray_foreach(&dev->sync_channels, struct nvkmd_nvrm_channel *, it) {
       uint32_t rc = nvkmd_nvrm_channel_rc_status(*it);
-      if (rc != 0) {
-         fprintf(stderr, "nvk/nvrm: %s channel %p stopped with RC error "
-                 "status 0x%x; the device is lost\n",
-                 (*it)->kind ? (*it)->kind : "?", (void *)*it, rc);
+      if (rc != 0 || __atomic_load_n(&(*it)->hung, __ATOMIC_ACQUIRE)) {
+         fprintf(stderr, "nvk/nvrm: %s channel %p stopped (%s, RC error "
+                 "status 0x%x); the device is lost\n",
+                 (*it)->kind ? (*it)->kind : "?", (void *)*it,
+                 (*it)->hung ? "hung" : "RC error", rc);
          nvkmd_nvrm_channel_report(*it);
          lost = true;
          break;
@@ -823,6 +824,60 @@ sync_channel_lost(struct nvkmd_nvrm_dev *dev)
    }
    simple_mtx_unlock(&dev->sync_mutex);
    return lost;
+}
+
+/* Hang detection, the counterpart of the job timeout Linux's DRM scheduler
+ * gives nouveau (10 s): NVK on RM submits straight to the channels, with no
+ * kernel scheduler to time a job out, so a channel parked for good (a
+ * semaphore acquire that is never released, with no RC error) would keep
+ * every CPU wait on it, and the process's exit, waiting forever.
+ *
+ * Progress is per device: the sum of the channels' completed fences. While
+ * some channel has incomplete work and that sum has not moved for
+ * hang_timeout_ns, every channel with incomplete work is stopped
+ * (nvkmd_nvrm_channel_stop()), and waits then fail with
+ * VK_ERROR_DEVICE_LOST. A channel waiting on a sibling that is still
+ * completing work is not stopped. Called from every CPU wait loop; cheap
+ * (one read per channel). Returns true if it stopped channels. */
+bool
+nvkmd_nvrm_dev_check_hang(struct nvkmd_nvrm_dev *dev)
+{
+   if (dev->hang_timeout_ns == 0)
+      return false;
+
+   bool stopped = false;
+   uint64_t now = os_time_get_nano();
+   simple_mtx_lock(&dev->sync_mutex);
+   uint64_t progress = 0;
+   bool busy = false;
+   util_dynarray_foreach(&dev->sync_channels, struct nvkmd_nvrm_channel *, it) {
+      if (nvkmd_nvrm_channel_lost(*it))
+         continue;
+      uint64_t done = nvkmd_nvrm_channel_completed(*it);
+      progress += done;
+      if (done < __atomic_load_n(&(*it)->wSeq, __ATOMIC_ACQUIRE))
+         busy = true;
+   }
+   if (!busy || progress != dev->hang_progress) {
+      dev->hang_progress = progress;
+      dev->hang_progress_ns = now;
+   } else if (now - dev->hang_progress_ns >= dev->hang_timeout_ns) {
+      fprintf(stderr, "nvk/nvrm: no GPU progress for %.1f s with work "
+              "queued; stopping the stalled channels (NVK_NVRM_HANG_TIMEOUT, "
+              "0 turns this off)\n", (now - dev->hang_progress_ns) / 1e9);
+      util_dynarray_foreach(&dev->sync_channels, struct nvkmd_nvrm_channel *, it) {
+         if (nvkmd_nvrm_channel_lost(*it) ||
+             nvkmd_nvrm_channel_completed(*it) >=
+             __atomic_load_n(&(*it)->wSeq, __ATOMIC_ACQUIRE))
+            continue;
+         nvkmd_nvrm_channel_report(*it);
+         nvkmd_nvrm_channel_stop(*it);
+         stopped = true;
+      }
+      dev->hang_progress_ns = now;
+   }
+   simple_mtx_unlock(&dev->sync_mutex);
+   return stopped;
 }
 
 static VkResult
@@ -877,6 +932,7 @@ sync_wait_impl(struct nvkmd_nvrm_dev *dev,
          break;
       }
 
+      nvkmd_nvrm_dev_check_hang(dev);
       if (sync_channel_lost(dev)) {
          result = VK_ERROR_DEVICE_LOST;
          break;
