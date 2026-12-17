@@ -16,6 +16,12 @@
 #include "util/os_misc.h"
 #include "util/u_debug.h"
 
+#ifdef __HAIKU__
+#include <FindDirectory.h>
+#include <driver_settings.h>
+#include <string.h>
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 nvk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 {
@@ -109,7 +115,28 @@ nvk_init_experimental_flags(struct nvk_instance *instance)
       { NULL, 0 },
    };
 
-   instance->experimental_flags = parse_debug_string(os_get_option("NVK_EXPERIMENTAL"), flags);
+   const char *experimental = os_get_option("NVK_EXPERIMENTAL");
+   instance->experimental_flags = parse_debug_string(experimental, flags);
+
+#ifdef __HAIKU__
+   /* Quasar's Graphics preferences: "Hardware video decoding" sets
+    * video_decode in ~/config/settings/quasar/nvk. NVK_EXPERIMENTAL, when
+    * set, decides alone. */
+   if (experimental == NULL) {
+      char path[B_PATH_NAME_LENGTH];
+      if (find_directory(B_USER_SETTINGS_DIRECTORY, -1, false, path,
+                         sizeof(path)) == B_OK &&
+          strlcat(path, "/quasar/nvk", sizeof(path)) < sizeof(path)) {
+         void *settings = load_driver_settings(path);
+         if (settings != NULL) {
+            if (get_driver_boolean_parameter(settings, "video_decode",
+                                             false, true))
+               instance->experimental_flags |= NVK_EXPERIMENTAL_VIDEO;
+            unload_driver_settings(settings);
+         }
+      }
+   }
+#endif
 }
 
 static void
