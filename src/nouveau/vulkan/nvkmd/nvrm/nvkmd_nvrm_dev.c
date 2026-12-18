@@ -16,6 +16,7 @@
 #include "vk_log.h"
 
 #include "util/u_memory.h"
+#include "util/u_process.h"
 #include "util/hash_table.h"
 
 #include "nvRmApi.h"
@@ -23,10 +24,27 @@
 #include "nvos.h"
 
 
+#ifdef __HAIKU__
+/* *out from a parameter's first value if it is a whole decimal number. */
+static void
+nvkmd_nvrm_parse_u64(const driver_parameter *param, uint64_t *out)
+{
+   if (param->value_count < 1)
+      return;
+   const char *value = param->values[0];
+   char *end;
+   unsigned long long v = strtoull(value, &end, 10);
+   if (end != value && *end == '\0')
+      *out = v;
+}
+#endif
+
 /* A number from the user's NVK settings file, ~/config/settings/quasar/nvk
  * (driver_settings format: one "key value" per line), which Quasar's
- * Graphics preferences write. Leaves *out unchanged without the file, the
- * key, or a valid number. */
+ * Graphics preferences write. A block
+ *    application "<executable name>" { key value }
+ * for the running program wins over the top-level value. Leaves *out
+ * unchanged without the file, the key, or a valid number. */
 static void
 nvkmd_nvrm_user_setting_u64(const char *key, uint64_t *out)
 {
@@ -36,17 +54,32 @@ nvkmd_nvrm_user_setting_u64(const char *key, uint64_t *out)
                       sizeof(path)) != B_OK)
       return;
    strlcat(path, "/quasar/nvk", sizeof(path));
-   void *settings = load_driver_settings(path);
-   if (settings == NULL)
+   void *handle = load_driver_settings(path);
+   if (handle == NULL)
       return;
-   const char *value = get_driver_parameter(settings, key, NULL, NULL);
-   if (value != NULL) {
-      char *end;
-      unsigned long long v = strtoull(value, &end, 10);
-      if (end != value && *end == '\0')
-         *out = v;
+   const driver_settings *settings = get_driver_settings(handle);
+   const char *program = util_get_process_name();
+   const driver_parameter *global = NULL, *own = NULL;
+   for (int i = 0; settings != NULL && i < settings->parameter_count; i++) {
+      const driver_parameter *param = &settings->parameters[i];
+      if (strcmp(param->name, key) == 0 && global == NULL) {
+         global = param;
+      } else if (strcmp(param->name, "application") == 0
+                 && param->value_count >= 1 && program != NULL
+                 && strcmp(param->values[0], program) == 0) {
+         for (int j = 0; j < param->parameter_count; j++) {
+            if (strcmp(param->parameters[j].name, key) == 0) {
+               own = &param->parameters[j];
+               break;
+            }
+         }
+      }
    }
-   unload_driver_settings(settings);
+   if (global != NULL)
+      nvkmd_nvrm_parse_u64(global, out);
+   if (own != NULL)
+      nvkmd_nvrm_parse_u64(own, out);
+   unload_driver_settings(handle);
 #else
    (void)key;
    (void)out;
@@ -101,7 +134,8 @@ nvkmd_nvrm_create_dev(struct nvkmd_pdev *_pdev,
    /* Hang timeout in seconds (nvkmd_nvrm_dev_check_hang()): 10 by default,
     * Linux nouveau's job timeout; 0 turns hang detection off. The
     * environment overrides the user's setting (Quasar's Graphics
-    * preferences, "hang_timeout" in ~/config/settings/quasar/nvk). */
+    * preferences, "hang_timeout" in ~/config/settings/quasar/nvk, or in
+    * the running program's own application block there). */
    uint64_t hang_s = 10;
    const char *hang = getenv("NVK_NVRM_HANG_TIMEOUT");
    if (hang != NULL)
