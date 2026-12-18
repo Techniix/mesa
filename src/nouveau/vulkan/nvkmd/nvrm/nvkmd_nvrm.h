@@ -10,7 +10,17 @@
 #include "util/u_dynarray.h"
 #include "util/simple_mtx.h"
 #include "vk_sync.h"
+/* Mesa's drf.h (through nv_push.h) and NVIDIA's nvmisc.h (through the RM
+ * headers) both define DRF_MASK, over the same "hi:lo" fields (64-bit and
+ * 32-bit masks). Whichever comes second has always won; dropping the first
+ * one's before the second keeps that and the redefinition warning away. */
+#if defined(__NV_MISC_H) && !defined(__NVHW_DRF_H__)
+#undef DRF_MASK		/* nvmisc.h came first: drf.h's will win */
+#endif
 #include "nv_push.h"
+#ifndef __NV_MISC_H
+#undef DRF_MASK		/* nvmisc.h comes below: its own will win */
+#endif
 
 #include <sys/types.h>
 

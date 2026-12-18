@@ -580,9 +580,16 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
    nvkmd_nvrm_init_shared_mem_sizes(&pdev->base.dev_info);
    pdev->base.dev_info.has_video = pdev->base.dev_info.cls_vdec != 0;
 
-   // TODO: bounds check
-   strcpy(pdev->base.dev_info.device_name, getNameParams.gpuNameString.ascii);
-   strcpy(pdev->base.dev_info.chipset_name, getShortNameParams.gpuShortNameString);
+   /* RM's strings are 64-byte buffers and need not be terminated; the
+    * chipset name has 16 bytes. Copy at most what each side holds. */
+   snprintf(pdev->base.dev_info.device_name,
+            sizeof(pdev->base.dev_info.device_name), "%.*s",
+            (int)sizeof(getNameParams.gpuNameString.ascii),
+            (const char *)getNameParams.gpuNameString.ascii);
+   snprintf(pdev->base.dev_info.chipset_name,
+            sizeof(pdev->base.dev_info.chipset_name), "%.*s",
+            (int)sizeof(getShortNameParams.gpuShortNameString),
+            (const char *)getShortNameParams.gpuShortNameString);
 
 
    /* Image compression: NIL's compressible PTE kinds, with RM's
@@ -610,8 +617,8 @@ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
 #ifdef __HAIKU__
    	/* Host-pointer import (VK_EXT_external_memory_host) goes through
    	 * ALLOC_OS_DESCRIPTOR, which needs os_lock_user_pages(). The Haiku
-   	 * kernel driver doesn't implement it yet (it panics), so don't offer
-   	 * the extension there. */
+   	 * kernel driver refuses it until Renga can pin user pages for the
+   	 * long term (Quasar's request R-5), so don't offer the extension. */
    	.has_userptr = false,
 #else
    	.has_userptr = true,
