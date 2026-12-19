@@ -24,7 +24,8 @@
  *           VK_EXT_external_memory_host (lavapipe; NVK after Quasar R-5).
  *           No CPU copy.
  *   DIRECT  the blit buffer's mapping is itself a cloneable area of this
- *           team, and app_server accepts it. No CPU copy.
+ *           team, and app_server accepts it. No CPU copy. Images after the
+ *           first one app_server refuses are COPY.
  *   COPY    otherwise: an area of ours per image, which the present thread
  *           fills from the mapping once the blit has finished. One CPU copy
  *           of system memory, until step 3b takes driver buffers
@@ -158,6 +159,7 @@ struct view_image {
    struct wsi_image base;
    ImageState state;
    area_id area;           /* ours (SHM, COPY), or -1 */
+   bool copy;              /* the present thread fills area from cpu_map */
    void *area_address;
    size_t area_size;
    uint32_t buffer;        /* app_server's id; 0 = not imported */
@@ -401,7 +403,7 @@ view_present_thread(view_swapchain *chain)
 
       lock.unlock();
       bool ok = view_fence_done(chain, next.index);
-      if (ok && chain->mode == BufferMode::COPY) {
+      if (ok && image->copy) {
          size_t bytes = (size_t)image->base.row_pitches[0] *
                         chain->extent.height;
          memcpy(image->area_address, image->base.cpu_map, bytes);
@@ -655,11 +657,13 @@ view_import(view_swapchain *chain, view_image *image)
                                        &image->buffer) == B_OK)
             return VK_SUCCESS;
       }
-      /* Not an area app_server takes: copy, for every image. */
+      /* Not an area app_server takes: copy, for this image and the ones
+       * after it (images already imported keep their mapping). */
       chain->mode = BufferMode::COPY;
    }
 
    if (chain->mode == BufferMode::COPY && image->area < 0) {
+      image->copy = true;
       size_t bytes = (size_t)desc.bytes_per_row * desc.height;
       image->area = view_create_area(bytes, &image->area_address,
                                      &image->area_size);
