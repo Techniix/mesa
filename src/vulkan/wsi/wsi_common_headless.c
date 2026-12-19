@@ -490,8 +490,17 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
 
 #ifdef __HAIKU__
-   /* Renga: a headless surface the surface layer attached to a window. The
-    * frames go to the window's bitmap hook (wsi_common_renga.cpp). */
+   /* Renga: a headless surface attached to a window. With a view, frames
+    * go through app_server's GpuSurface (wsi_common_renga_surface.cpp);
+    * with the surface layer's bitmap hook, to the hook
+    * (wsi_common_renga.cpp). */
+   const struct wsi_renga_swapchain_view *renga_view =
+      wsi_renga_find_view(pCreateInfo);
+   if (renga_view != NULL && renga_view->view != NULL) {
+      return wsi_renga_create_view_swapchain(device, wsi_device, pCreateInfo,
+                                             pAllocator, renga_view->view,
+                                             swapchain_out);
+   }
    const struct wsi_renga_swapchain_bitmap_hook *renga_hook =
       wsi_renga_find_bitmap_hook(pCreateInfo);
    if (renga_hook != NULL && renga_hook->bitmap_hook != NULL) {

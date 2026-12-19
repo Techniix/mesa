@@ -48,6 +48,33 @@ wsi_renga_create_swapchain(VkDevice device,
                            void *bitmap_hook,
                            struct wsi_swapchain **swapchain_out);
 
+/* A BView to present into through Renga's GpuSurface (app_server's GPU
+ * presentation path, <add-ons/graphics/GpuSurface.h>; wsi_common_renga_
+ * surface.cpp). Private like the bitmap hook, until the Renga surface
+ * extension has its registered name; then the view comes with the
+ * VkSurfaceKHR instead. 'RGA' 0x03. */
+#define WSI_RENGA_STRUCTURE_TYPE_SWAPCHAIN_VIEW ((VkStructureType)0x52474103)
+
+struct wsi_renga_swapchain_view {
+   VkStructureType sType;
+   const void *pNext;
+   /* A BView* attached to a window, valid for the swapchain's lifetime. */
+   void *view;
+};
+
+const struct wsi_renga_swapchain_view *
+wsi_renga_find_view(const VkSwapchainCreateInfoKHR *create_info);
+
+/* VK_ERROR_INITIALIZATION_FAILED when this system's app_server has no
+ * GpuSurface (Renga images before GPU step 3a). */
+VkResult
+wsi_renga_create_view_swapchain(VkDevice device,
+                                struct wsi_device *wsi_device,
+                                const VkSwapchainCreateInfoKHR *create_info,
+                                const VkAllocationCallbacks *allocator,
+                                void *view,
+                                struct wsi_swapchain **swapchain_out);
+
 #ifdef __cplusplus
 }
 #endif

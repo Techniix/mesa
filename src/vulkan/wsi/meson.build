@@ -40,6 +40,9 @@ endif
 # Haiku.
 if host_machine.system() == 'haiku'
   files_vulkan_wsi += files('wsi_common_renga.cpp')
+  # Presentation through Renga's GpuSurface (GPU item step 3a); built only
+  # when the Renga headers have GpuSurface.h, resolved at run time.
+  files_vulkan_wsi += files('wsi_common_renga_surface.cpp')
   # QUASAR_FRAMETIMES: frame-time summaries of vkQueuePresentKHR.
   files_vulkan_wsi += files('wsi_common_frametimes.c')
   platform_deps += cpp.find_library('be')
